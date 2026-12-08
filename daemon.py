@@ -586,8 +586,9 @@ class BodyCamTrackingMode(LiveTrackingMode):
 
     def update(self, result):
         if not self._has_subject:
-            self._torso_target = None
-            self._torso_hist.clear()
+            with self._lock:
+                self._torso_target = None
+                self._torso_hist.clear()
         super().update(result)
         torso_cfg = self._cfg.get('servos', {}).get('torso')
         if not (self.active and torso_cfg):
@@ -599,18 +600,19 @@ class BodyCamTrackingMode(LiveTrackingMode):
         deadzone = lt_cfg.get('deadzone_px', 25) / self._cfg.get('camera', {}).get('width', 640)
         err      = fx - 0.5
         frame_ts = getattr(self, 'frame_ts', None) or (time.time() - self._CAPTURE_LATENCY)
-        ref      = self._torso_angle_at(frame_ts - self._SENSOR_LATENCY)
-        if ref is None:
-            ref = self._servos.get_angle('torso')
-        if abs(err) <= deadzone:
-            if self._torso_target is None:
-                self._torso_target = ref
-            return
-        offset = err * float(lt_cfg.get('camera_hfov', 70)) * self._TORSO_GAIN
-        if torso_cfg.get('invert', False):
-            offset = -offset
-        self._torso_target = max(torso_cfg.get('min_angle', 0),
-                                 min(torso_cfg.get('max_angle', 180), ref + offset))
+        with self._lock:
+            ref = self._torso_angle_at(frame_ts - self._SENSOR_LATENCY)
+            if ref is None:
+                ref = self._servos.get_angle('torso')
+            if abs(err) <= deadzone:
+                if self._torso_target is None:
+                    self._torso_target = ref
+                return
+            offset = err * float(lt_cfg.get('camera_hfov', 70)) * self._TORSO_GAIN
+            if torso_cfg.get('invert', False):
+                offset = -offset
+            self._torso_target = max(torso_cfg.get('min_angle', 0),
+                                     min(torso_cfg.get('max_angle', 180), ref + offset))
 
     def _step(self, sx: float, sy: float):
         lt_cfg     = self._cfg.get('live_tracking', {})
@@ -624,10 +626,12 @@ class BodyCamTrackingMode(LiveTrackingMode):
         torso_cfg = servo_cfgs.get('torso')
         if torso_cfg:
             cur = self._servos.get_angle('torso')
-            self._torso_hist.append((time.time(), cur))
-            if self._torso_target is not None:
+            with self._lock:
+                self._torso_hist.append((time.time(), cur))
+                target = self._torso_target
+            if target is not None:
                 self._servos.set_servo('torso', self._toward(
-                    cur, self._torso_target, float(torso_cfg.get('speed_limit', 45)),
+                    cur, target, float(torso_cfg.get('speed_limit', 45)),
                     torso_cfg.get('min_angle', 0), torso_cfg.get('max_angle', 180)))
 
         for name, err, aim_key in (('pan', err_x, 'head_aim_pan'),
@@ -838,6 +842,10 @@ class LiveFollowDaemon:
                     continue   # body-mounted camera: BodyCamTrackingMode drives the torso
                 if (isinstance(servos._backend, FppOverlayServoBackend)
                         and not self._overlay_active):
+                    continue
+                if not getattr(self._mode, '_has_subject', False):
+                    # No subject: _home_loop is gliding pan/tilt/torso to rest.
+                    # Stand down so the two loops don't fight over the torso servo.
                     continue
                 offset = servos.get_angle('pan') - float(cfg.get('servo_pan_center', 90))
                 if cfg.get('servo_torso_invert', False):
